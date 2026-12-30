@@ -13,6 +13,8 @@ import android.util.Log
 import com.abk.kernel.data.model.SusfsConfig
 import com.abk.kernel.data.model.SusfsRuntimeStatus
 import com.abk.kernel.data.model.KernelSupport
+import com.abk.kernel.data.model.KSU_VARIANT_NYASU
+import com.abk.kernel.data.model.KSU_VARIANT_OFFICIAL
 import com.abk.kernel.data.model.KernelTcpCongestionControlState
 import com.abk.kernel.data.model.RootGrantApp
 import com.abk.kernel.data.model.ROOT_PROFILE_FLAG_NO_NEW_PRIVS
@@ -741,7 +743,22 @@ object RootUtils {
         }
     }
 
-    fun readManagerRuntimeSnapshot(): ManagerRuntimeSnapshot {
+    // Agent/MCP and diagnostic reads must never create modules or trigger Meta Mount.
+    fun readManagerRuntimeSnapshot(): ManagerRuntimeSnapshot = collectManagerSnapshot()
+
+    fun prepareAndReadManagerRuntimeSnapshot(): ManagerRuntimeSnapshot =
+        collectManagerSnapshot(::prepareMetaMount)
+
+    private fun prepareMetaMount(control: String?) {
+        if (control?.contains(ABK_META_MOUNT_ID) == true ||
+            runCatching { File(ABK_META_MOUNT_SYSFS_ENABLED).exists() }.getOrDefault(false)
+        ) {
+            ensureAbkMetaMountPlaceholder()
+            triggerAbkMetaMountPrepare()
+        }
+    }
+
+    private fun collectManagerSnapshot(beforeModuleList: ((String?) -> Unit)? = null): ManagerRuntimeSnapshot {
         val manager = detectManagerRuntime()
         if (!manager.active) {
             return ManagerRuntimeSnapshot(manager = manager)
@@ -757,13 +774,7 @@ object RootUtils {
                 ?.takeIf { it.isNotBlank() && it.startsWith("{") }
         }
 
-        if (control?.contains(ABK_META_MOUNT_ID) == true ||
-            runCatching { File(ABK_META_MOUNT_SYSFS_ENABLED).exists() }.getOrDefault(false)
-        ) {
-            ensureAbkMetaMountPlaceholder()
-            triggerAbkMetaMountPrepare()
-        }
-
+        beforeModuleList?.invoke(control)
         val modules = listKsuModules().takeIf { it.success }
             ?.output
             ?.joinToString("\n")
@@ -2077,9 +2088,15 @@ object RootUtils {
         // agree, and a BakaSU kernel is never shown as SukiSU.
         val canonicalControlVariant = KernelSupport.inferRuntimeKsuFamily(controlVariant)
             ?: controlVariant
-        val displayVariant = canonicalControlVariant.ifBlank { nativeVariant }
+        val displayVariant = when (canonicalControlVariant) {
+            KSU_VARIANT_OFFICIAL -> "KernelSU"
+            else -> canonicalControlVariant.ifBlank { nativeVariant }
+        }
         val diagnostics = buildList {
-            if (controlJson == null && !status.isLkmMode) {
+            // Unmodified upstream kernels and the first ABK BakaSU build have no Control API.
+            val expectsControl = nativeVariant == KSU_VARIANT_NYASU ||
+                status.fullVersion.endsWith("@BakaSU-ABK", ignoreCase = true)
+            if (controlJson == null && !status.isLkmMode && expectsControl) {
                 add(tr(R.string.ru_diag_control_no_response))
             }
         }
